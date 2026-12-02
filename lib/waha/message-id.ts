@@ -39,6 +39,24 @@ export function bareWaMessageId(id: string): string {
 }
 
 /**
+ * O id DA MENSAGEM, sem o chat e sem o participante — o que uma citação aponta.
+ *
+ * `bareWaMessageId` corta no ÚLTIMO `_`, e isso basta na conversa individual
+ * (`false_<chat>_<msg>`). No grupo o id completo tem um 4º segmento, o
+ * participante (`false_<grupo>@g.us_<msg>_<participante>`): ali o último
+ * segmento é o JID de quem escreveu, igual para toda mensagem dessa pessoa no
+ * grupo — usá-lo como id da citada casaria a mensagem errada. Aqui o miolo
+ * depois de `@g.us_` vence; fora de grupo, o comportamento é o do bare.
+ */
+export function idDaMensagemNoFio(id: string): string {
+  const marca = id.indexOf('@g.us_');
+  if (marca === -1) return bareWaMessageId(id);
+  const resto = id.slice(marca + '@g.us_'.length);
+  const fim = resto.indexOf('_');
+  return fim === -1 ? resto : resto.slice(0, fim);
+}
+
+/**
  * A forma em que o ENVIO grava `messages.external_id` — a MESMA string que o
  * eco grava, senão o `unique (organization_id, external_id)` nunca recusa a
  * segunda linha (#196).

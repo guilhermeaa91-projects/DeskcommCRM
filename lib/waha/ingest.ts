@@ -39,7 +39,7 @@ import { estamparAtribuicaoDoContato, metadataDoAnuncio } from "@/lib/leads/atri
 import { ancoraCtwaDaMensagem } from "@/lib/leads/prova-meta-lead-submitted";
 import { extrairAtribuicaoWaha } from "@/lib/waha/atribuicao-de-anuncio";
 import { extrairEEstamparAtribuicaoGoogle } from "@/lib/plataformas-de-anuncio/google/atribuicao";
-import { criarIngestDeGrupoDb, gravarMensagemDeGrupo } from "@/lib/grupos/ingest";
+import { criarIngestDeGrupoDb, gravarMensagemDeGrupo, type CitacaoDeGrupo } from "@/lib/grupos/ingest";
 import type { RemetenteDeGrupo } from "@/lib/messaging/remetente-de-grupo";
 import { previaDaMensagem } from "@/lib/messaging/previa-da-mensagem";
 import { PREVIA_DA_APAGADA_PELO_CONTATO } from "@/lib/messaging/texto-retido";
@@ -50,10 +50,11 @@ import { ackToStatus } from "@/lib/types/messaging";
 import { fraseDaFalhaDeCanal } from "@/lib/channels/frases-de-falha";
 import { emitirFalhaDeEntrega, telefoneDoEmbed, type EmbedDoContato } from "@/lib/messaging/falha-de-entrega";
 import type { WahaEnvelope, WahaPayload } from "@/lib/waha/envelope";
-import { bareWaMessageId, chatIdFromWaMessageId, wahaEchoExternalIds } from "@/lib/waha/message-id";
+import { bareWaMessageId, chatIdFromWaMessageId, idDaMensagemNoFio, wahaEchoExternalIds } from "@/lib/waha/message-id";
 import { logger } from "@/lib/logger";
 import { numeroJaAquecido } from "@/lib/ai/pacing-knobs";
 import { nomeDeArquivoLimpo } from "@/lib/messaging/media/nome-de-arquivo";
+import { metadataDaCitacaoSemLinha, type MidiaCitada } from "@/lib/messaging/citacao-sem-linha";
 import {
   ehNumeroInternoDeAviso,
   registrarMensagemIgnorada,
@@ -856,6 +857,22 @@ function grupoDoEnvio(p: WahaPayload, chatId: string): string | null {
  * o INSERT falha, e um throw aqui só faria o provedor reentregar o que o dedup
  * por `external_id` já recusaria.
  */
+/**
+ * A citação de uma mensagem de GRUPO, no formato neutro da gravação de grupo.
+ *
+ * Mensagem de grupo é gravada com o id COMPLETO do provedor, e ele termina no
+ * participante: `false_<grupo>@g.us_<bare>_<participante>`. O `replyTo.id` vem
+ * bare (ou completo, conforme quem escreveu a citada). Por isso a gravação de
+ * grupo recebe só o `<bare>` (`idDoFio`) e procura a citada pelo miolo — a
+ * regra que `resolverMensagemCitada` usa na conversa individual não alcança
+ * esse formato (o sufixo `_<bare>` lá não casa com o participante no fim).
+ */
+function citacaoDoGrupo(p: WahaPayload): CitacaoDeGrupo | null {
+  const c = citacaoDoPayload(p);
+  if (!c) return null;
+  return { idDoFio: idDaMensagemNoFio(c.id), texto: c.texto, midia: c.midia };
+}
+
 async function ingerirMensagemDeGrupo(
   admin: Admin,
   session: Session,
@@ -885,6 +902,7 @@ async function ingerirMensagemDeGrupo(
       // também tem as menções que o celular escreveu.
       mencoes: mencoesDoGrupo(p),
       rawType: p.type ?? null,
+      citacao: citacaoDoGrupo(p),
     });
   } catch (err) {
     logger.error("waha.ingest: mensagem de grupo não gravada", {
@@ -1088,18 +1106,61 @@ function contextoDoBaileys(p: WahaPayload): Record<string, unknown> | null {
  * o texto aparece quando o normalizado não o traz. Sem id não há o que
  * resolver: devolve `null` e a mensagem entra solta, como sempre entrou.
  */
-function citacaoDoPayload(p: WahaPayload): { id: string; texto: string | null } | null {
+function citacaoDoPayload(p: WahaPayload): { id: string; texto: string | null; midia: MidiaCitada | null } | null {
   const direto = objetoSimples(p.replyTo);
   const contexto = contextoDoBaileys(p);
   const id = textoNaoVazio(direto?.id) ?? textoNaoVazio(contexto?.stanzaId);
   if (!id) return null;
   const citada = objetoSimples(contexto?.quotedMessage);
+  // A citada em forma crua do Baileys mora em DOIS lugares, conforme a versão
+  // do NOWEB: `replyTo._data` (o normalizado leva o miolo junto — medido no
+  // WAHA 2026.7.2, ver `MIDIA_DA_CITADA_MEDIDA` no teste) e
+  // `contextInfo.quotedMessage`. Os dois têm o mesmo formato.
+  const midia = midiaDaCitada(objetoSimples(direto?._data)) ?? midiaDaCitada(citada);
   const texto =
     textoNaoVazio(direto?.body) ??
     textoNaoVazio(citada?.conversation) ??
     textoNaoVazio(objetoSimples(citada?.extendedTextMessage)?.text) ??
+    midia?.legenda ??
     null;
-  return { id, texto };
+  return { id, texto, midia: midia ? midia.midia : null };
+}
+
+/**
+ * A citada é MÍDIA? Lê o tipo e, quando há, o nome do arquivo e a legenda.
+ *
+ * Sem isto, a resposta em cima de um PDF chegava sem nada: o `replyTo` de uma
+ * mídia não traz `body`, então nem o texto de reserva (`reply_to_body`) era
+ * gravado — e a tela mostrava a resposta solta ("pode seguir essa tabela"),
+ * sem dizer QUAL tabela. No caso real que originou isto, a citada era um PDF
+ * de tabela de preços enviado antes de a conversa existir no CRM.
+ *
+ * `documentWithCaptionMessage` embrulha o `documentMessage` num `message` a
+ * mais (documento com legenda); os outros tipos vêm direto.
+ */
+function midiaDaCitada(
+  msg: Record<string, unknown> | null,
+): { midia: MidiaCitada; legenda: string | null } | null {
+  if (!msg) return null;
+  const embrulhado = objetoSimples(objetoSimples(msg.documentWithCaptionMessage)?.message);
+  const fonte = embrulhado ?? msg;
+  const TIPOS: Array<[string, MidiaCitada["type"]]> = [
+    ["documentMessage", "document"],
+    ["imageMessage", "image"],
+    ["videoMessage", "video"],
+    ["audioMessage", "audio"],
+    ["stickerMessage", "sticker"],
+  ];
+  for (const [chave, type] of TIPOS) {
+    const m = objetoSimples(fonte[chave]);
+    if (!m) continue;
+    const filename = nomeDeArquivoLimpo(m.fileName) ?? nomeDeArquivoLimpo(m.title);
+    return {
+      midia: { type, ...(filename ? { filename } : {}) },
+      legenda: textoNaoVazio(m.caption),
+    };
+  }
+  return null;
 }
 
 /**
@@ -1296,10 +1357,11 @@ async function handleInbound(
         // O pino em `metadata.location` é o que a tela desenha (`LocationCard`) e o
         // que `localizacaoDaMensagem` lê — a mesma chave do canal oficial.
         ...(localizacaoDoPayload(p) ? { location: localizacaoDoPayload(p) } : {}),
-        // O texto citado só entra quando NÃO há ponteiro: com a linha
+        // O que foi citado só entra quando NÃO há ponteiro: com a linha
         // resolvida, a citada no banco é a fonte da verdade — uma edição
         // posterior mudaria o que a tela mostra, e a cópia ficaria velha.
-        ...(citacao?.texto && !citadaId ? { reply_to_body: citacao.texto } : {}),
+        // Texto e/ou mídia citada: contrato em `lib/messaging/citacao-sem-linha.ts`.
+        ...(citadaId ? {} : metadataDaCitacaoSemLinha(citacao)),
         // O anúncio DESTA mensagem vai junto — o contato guarda só o primeiro, e
         // quem volta por outro anúncio precisa deixar rastro. Ver `metadataDoAnuncio`.
         ...metadataDoAnuncio(atribuicao),
@@ -1760,8 +1822,8 @@ async function handleOutboundFromUserPhone(
         fromMe: true,
         // O pino que o dono mandou do celular: mesma chave do inbound.
         ...(localizacaoDoPayload(p) ? { location: localizacaoDoPayload(p) } : {}),
-        // Mesmo critério do inbound: cópia do texto só quando não há ponteiro.
-        ...(citacao?.texto && !citadaId ? { reply_to_body: citacao.texto } : {}),
+        // Mesmo critério do inbound: cópia do citado só quando não há ponteiro.
+        ...(citadaId ? {} : metadataDaCitacaoSemLinha(citacao)),
         // Mesma regra do inbound (#2613): nome só quando há nome.
         ...(nomeDoArquivo ? { media_filename: nomeDoArquivo } : {}),
       },

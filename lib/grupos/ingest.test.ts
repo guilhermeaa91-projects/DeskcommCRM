@@ -15,8 +15,10 @@ function db(
   grupo: Awaited<ReturnType<IngestDeGrupoDb["grupoLigado"]>>,
   dup = false,
   messageId = "m1",
+  citadaNoCrm: string | null = null,
 ) {
   return {
+    resolverCitada: vi.fn<IngestDeGrupoDb["resolverCitada"]>(async () => citadaNoCrm),
     grupoLigado: vi.fn<IngestDeGrupoDb["grupoLigado"]>(async () => grupo),
     criarContatoDoGrupo: vi.fn<IngestDeGrupoDb["criarContatoDoGrupo"]>(async () => "contato-g"),
     criarConversaDoGrupo: vi.fn<IngestDeGrupoDb["criarConversaDoGrupo"]>(async () => "conversa-g"),
@@ -628,5 +630,116 @@ describe("criarIngestDeGrupoDb — dois webhooks do mesmo grupo novo terminam nu
     ).resolves.toBeUndefined();
     expect(aviso).toHaveBeenCalled();
     aviso.mockRestore();
+  });
+});
+
+/**
+ * O "RESPONDER EM CIMA" DENTRO DO GRUPO.
+ *
+ * Até aqui a gravação de grupo ignorava a citação por inteiro: medido numa
+ * instalação real (21 dias), 23 respostas citadas em grupos, ZERO com o fio —
+ * e em 20 delas a citada estava gravada na mesma conversa.
+ */
+describe("gravarMensagemDeGrupo — citação", () => {
+  const CITACAO = { idDoFio: "3EB0AAAA00000000000001", texto: "Pessoal, vejam os valores", midia: null };
+
+  it("citada no CRM: grava o ponteiro, procurando SÓ na conversa do grupo, e não copia nada", async () => {
+    const d = db(ligado(), false, "m1", "msg-citada");
+    await gravarMensagemDeGrupo(d, entrada({ citacao: CITACAO }));
+    expect(d.resolverCitada).toHaveBeenCalledWith(ORG, "v", CITACAO.idDoFio);
+    const row = d.inserirMensagem.mock.calls[0]![0]!;
+    expect(row.reply_to_message_id).toBe("msg-citada");
+    expect(Object.keys(row.metadata as object)).not.toContain("reply_to_body");
+  });
+
+  it("citada fora do CRM: o que foi citado fica em `metadata`, como na conversa individual", async () => {
+    const d = db(ligado());
+    await gravarMensagemDeGrupo(
+      d,
+      entrada({ citacao: { idDoFio: CITACAO.idDoFio, texto: null, midia: { type: "document", filename: "tabela.pdf" } } }),
+    );
+    const row = d.inserirMensagem.mock.calls[0]![0]!;
+    expect(row.reply_to_message_id).toBeNull();
+    expect(row.metadata).toMatchObject({ reply_to_media: { type: "document", filename: "tabela.pdf" } });
+  });
+
+  it("CONTROLE: sem citação, nem procura — e o ponteiro sai nulo", async () => {
+    const d = db(ligado());
+    await gravarMensagemDeGrupo(d, entrada());
+    expect(d.resolverCitada).not.toHaveBeenCalled();
+    expect(d.inserirMensagem.mock.calls[0]![0]!.reply_to_message_id).toBeNull();
+  });
+});
+
+/**
+ * A busca REAL da citada contra os `external_id` de grupo como eles são
+ * gravados (formas medidas em produção, números trocados): o id da mensagem
+ * fica no MEIO, entre o grupo e o participante. O dublê aplica o LIKE de
+ * verdade (com `\_` escapado) e os filtros de organização e conversa.
+ */
+describe("criarIngestDeGrupoDb — resolverCitada", () => {
+  const LINHAS = [
+    { id: "com-participante", organization_id: ORG, conversation_id: "v", external_id: "false_120363000000000001@g.us_3EB0AAAA00000000000001_7439000000001@lid" },
+    { id: "sem-participante", organization_id: ORG, conversation_id: "v", external_id: "true_120363000000000001@g.us_3A0000000000000000B1" },
+    { id: "outra-conversa", organization_id: ORG, conversation_id: "w", external_id: "false_120363000000000002@g.us_3A0000000000000000C2_7439000000001@lid" },
+    { id: "outra-org", organization_id: "org-2", conversation_id: "v", external_id: "false_120363000000000001@g.us_3A0000000000000000D3_7439000000001@lid" },
+  ];
+  function likeParaRegex(padrao: string): RegExp {
+    let r = "";
+    for (let i = 0; i < padrao.length; i++) {
+      const c = padrao[i]!;
+      if (c === "\\") { r += padrao[++i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); continue; }
+      r += c === "%" ? ".*" : c === "_" ? "." : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp(`^${r}$`);
+  }
+  function admin() {
+    const lidos: string[] = [];
+    const from = () => {
+      const filtros: Array<[string, unknown]> = [];
+      let padrao: string | null = null;
+      const q = {
+        select: () => q,
+        eq: (c: string, v: unknown) => { filtros.push([c, v]); return q; },
+        like: (_c: string, p: string) => { padrao = p; lidos.push(p); return q; },
+        limit: () => q,
+        maybeSingle: async () => ({
+          data:
+            LINHAS.find(
+              (l) =>
+                filtros.every(([c, v]) => (l as Record<string, unknown>)[c] === v) &&
+                (padrao === null || likeParaRegex(padrao).test(l.external_id)),
+            ) ?? null,
+          error: null,
+        }),
+      };
+      return q;
+    };
+    return { admin: { from }, lidos };
+  }
+
+  it("acha a citada com participante no fim", async () => {
+    const { admin: a } = admin();
+    await expect(criarIngestDeGrupoDb(a as never).resolverCitada(ORG, "v", "3EB0AAAA00000000000001")).resolves.toBe("com-participante");
+  });
+
+  it("acha a citada sem participante (eco de envio nosso)", async () => {
+    const { admin: a } = admin();
+    await expect(criarIngestDeGrupoDb(a as never).resolverCitada(ORG, "v", "3A0000000000000000B1")).resolves.toBe("sem-participante");
+  });
+
+  it("não atravessa conversa nem organização", async () => {
+    const { admin: a } = admin();
+    const db = criarIngestDeGrupoDb(a as never);
+    await expect(db.resolverCitada(ORG, "v", "3A0000000000000000C2")).resolves.toBeNull();
+    await expect(db.resolverCitada(ORG, "v", "3A0000000000000000D3")).resolves.toBeNull();
+  });
+
+  it("id curto ou com curinga de LIKE nem consulta: casaria outra mensagem por acaso", async () => {
+    const { admin: a, lidos } = admin();
+    const db = criarIngestDeGrupoDb(a as never);
+    await expect(db.resolverCitada(ORG, "v", "3EB0")).resolves.toBeNull();
+    await expect(db.resolverCitada(ORG, "v", "%%%%%%%%%%%%%%%%%%%%")).resolves.toBeNull();
+    expect(lidos).toEqual([]);
   });
 });

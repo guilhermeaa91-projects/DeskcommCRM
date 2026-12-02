@@ -47,6 +47,14 @@ import { TextoRetidoDaMensagem } from "@/components/inbox/TextoRetidoDaMensagem"
 import { AnuncioCard } from "@/components/inbox/AnuncioCard";
 import { TextoComLinks } from "@/components/inbox/TextoComLinks";
 import {
+  TIPOS_DE_MIDIA_CITADA,
+  lerCitacaoSemLinha,
+  resumoDaCitacaoSemLinha,
+  rotuloDaMidiaCitada,
+  type TipoDeMidiaCitada,
+} from "@/lib/messaging/citacao-sem-linha";
+import { nomeOriginalDaMensagem } from "@/lib/messaging/media/nome-de-arquivo";
+import {
   extractCitations,
   isAiGeneratedMessage,
 } from "@/lib/ai/citations/types";
@@ -495,6 +503,21 @@ export function MessageBubble({
    * pede ao `ChatThread` que carregue o histórico até ela.
    */
   const idDaCitada = citada?.id ?? message.reply_to_message_id ?? null;
+  /**
+   * A CITADA NÃO ESTÁ NO CRM — mas o canal disse o que era.
+   *
+   * Sem ponteiro, a ingestão guarda o que foi citado em `metadata`
+   * (`lib/messaging/citacao-sem-linha.ts`): o texto, ou o tipo e o nome do
+   * arquivo. Até aqui a chave era gravada e nenhuma tela a lia, e a resposta
+   * aparecia solta ("pode seguir essa tabela" — qual tabela?).
+   *
+   * Só em linha gravada pelo CANAL (`external_device`: a recebida e a digitada
+   * no celular). Em linha enviada pela API, `metadata` é entrada do cliente
+   * (a mesma régua do nome de quem enviou, #3649) — aceitar a chave ali
+   * deixaria uma integração desenhar uma "citação" que ninguém fez.
+   */
+  const citacaoSemLinha =
+    !idDaCitada && message.sent_via === "external_device" ? lerCitacaoSemLinha(message.metadata) : null;
 
   async function reenviar(confirmado: boolean) {
     if (!onReenviar || ocupado) return;
@@ -708,6 +731,17 @@ export function MessageBubble({
                 ? t("Mensagem ocultada no CRM")
                 : citada.type === "contact"
                 ? resolveSharedContact(citada)?.name || t("Contato")
+                : !citada.body?.trim() && (TIPOS_DE_MIDIA_CITADA as readonly string[]).includes(citada.type)
+                ? // Mídia sem legenda: o nome do arquivo diz mais que "(sem texto)".
+                  rotuloDaMidiaCitada(
+                    {
+                      type: citada.type as TipoDeMidiaCitada,
+                      ...(nomeOriginalDaMensagem(citada.metadata)
+                        ? { filename: nomeOriginalDaMensagem(citada.metadata)! }
+                        : {}),
+                    },
+                    t,
+                  )
                 : citada.body?.trim()
                 ? // Link dentro do <button> da citação é HTML inválido (controle
                   // interativo aninhado): o clique no endereço também dispararia
@@ -717,6 +751,24 @@ export function MessageBubble({
                   ? citada.body.trim()
                   : <TextoComLinks texto={citada.body.trim()} />
                 : t("(sem texto)")}
+            </span>
+          </CitacaoDaBolha>
+        )}
+        {citacaoSemLinha && (
+          // Sem `aoTocar`: não há original para onde ir. O bloco é o mesmo do
+          // fio (mesma moldura), só que não é botão — ver `CitacaoDaBolha`.
+          <CitacaoDaBolha
+            rotulo={t("Mensagem citada")}
+            className={cn(
+              "mb-1 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs",
+              isOutbound
+                ? "border-primary-foreground/50 bg-primary-foreground/10"
+                : "border-primary bg-background/60",
+            )}
+          >
+            <span className="block font-medium opacity-80">{t("Mensagem citada")}</span>
+            <span className="line-clamp-2 wrap-anywhere opacity-70" data-testid="citacao-sem-linha">
+              <TextoComLinks texto={resumoDaCitacaoSemLinha(citacaoSemLinha, t)} />
             </span>
           </CitacaoDaBolha>
         )}

@@ -425,3 +425,118 @@ describe("controle — sem citação, nada muda", () => {
     expect(Object.keys(linha!.metadata ?? {})).not.toContain("reply_to_body");
   });
 });
+
+/**
+ * A CITADA É MÍDIA E NÃO ESTÁ NO CRM.
+ *
+ * O `replyTo` de uma mídia NÃO traz `body`: vem o id e o miolo cru em
+ * `replyTo._data` (forma medida no WAHA 2026.7.2 NOWEB — abaixo, com o nome do
+ * arquivo trocado por um inventado e os campos binários cortados). Sem ler o miolo, a
+ * resposta "pode seguir essa tabela" entrava sem NADA da citação: nem ponteiro
+ * (a citada era anterior à conversa no CRM), nem texto de reserva.
+ */
+const MIDIA_DA_CITADA_MEDIDA = {
+  id: "3EB0BBBB0000000000000002",
+  _data: {
+    documentMessage: {
+      title: "TABELA DE PREÇO EXEMPLO 01-01-26.pdf",
+      fileName: "TABELA DE PREÇO EXEMPLO 01-01-26.pdf",
+      mimetype: "application/pdf",
+      pageCount: 1,
+      fileLength: "43614",
+    },
+  },
+};
+
+describe("a citada é mídia fora do CRM: o que foi citado não se perde", () => {
+  it("PDF citado (forma medida): grava tipo e nome do arquivo em `reply_to_media`", async () => {
+    const { admin, messages } = bancoDeMentira();
+
+    await dispatchWahaEvent(
+      admin as never,
+      SESSION as never,
+      envelope({ ...RECEBIDA_CITANDO_IA, body: "Pode usar essa tabela", replyTo: MIDIA_DA_CITADA_MEDIDA }),
+      "req-1",
+    );
+
+    const linha = citadaGravada(messages, RECEBIDA_CITANDO_IA.id!);
+    expect(linha!.reply_to_message_id).toBeNull();
+    expect(linha!.metadata?.reply_to_media, "a resposta entrou sem dizer QUAL tabela").toEqual({
+      type: "document",
+      filename: "TABELA DE PREÇO EXEMPLO 01-01-26.pdf",
+    });
+    // Documento sem legenda não inventa texto.
+    expect(Object.keys(linha!.metadata ?? {})).not.toContain("reply_to_body");
+  });
+
+  it("imagem com legenda pelo `quotedMessage`: tipo em `reply_to_media` e a legenda como texto", async () => {
+    const { admin, messages } = bancoDeMentira();
+
+    await dispatchWahaEvent(
+      admin as never,
+      SESSION as never,
+      envelope({
+        ...RECEBIDA_CITANDO_IA,
+        replyTo: undefined,
+        _data: {
+          message: {
+            extendedTextMessage: {
+              contextInfo: {
+                stanzaId: NAO_EXISTE,
+                quotedMessage: { imageMessage: { caption: "Proposta cadastrada EXEMPLO", mimetype: "image/jpeg" } },
+              },
+            },
+          },
+        },
+      }),
+      "req-1",
+    );
+
+    const linha = citadaGravada(messages, RECEBIDA_CITANDO_IA.id!);
+    expect(linha!.metadata?.reply_to_media).toEqual({ type: "image" });
+    expect(linha!.metadata?.reply_to_body).toBe("Proposta cadastrada EXEMPLO");
+  });
+
+  it("documento COM legenda (`documentWithCaptionMessage`, embrulhado): nome e legenda", async () => {
+    const { admin, messages } = bancoDeMentira();
+
+    await dispatchWahaEvent(
+      admin as never,
+      SESSION as never,
+      envelope({
+        ...RECEBIDA_CITANDO_IA,
+        replyTo: {
+          id: NAO_EXISTE,
+          _data: {
+            messageContextInfo: {},
+            documentWithCaptionMessage: {
+              message: { documentMessage: { fileName: "contrato.pdf", caption: "segue o contrato" } },
+            },
+          },
+        },
+      }),
+      "req-1",
+    );
+
+    const linha = citadaGravada(messages, RECEBIDA_CITANDO_IA.id!);
+    expect(linha!.metadata?.reply_to_media).toEqual({ type: "document", filename: "contrato.pdf" });
+    expect(linha!.metadata?.reply_to_body).toBe("segue o contrato");
+  });
+
+  it("mídia citada QUE ESTÁ no CRM: vira ponteiro e não copia nada", async () => {
+    const { admin, messages } = bancoDeMentira([
+      { id: "msg-pdf", conversation_id: "conversa-1", external_id: MIDIA_DA_CITADA_MEDIDA.id, direction: "outbound" },
+    ]);
+
+    await dispatchWahaEvent(
+      admin as never,
+      SESSION as never,
+      envelope({ ...RECEBIDA_CITANDO_IA, replyTo: MIDIA_DA_CITADA_MEDIDA }),
+      "req-1",
+    );
+
+    const linha = citadaGravada(messages, RECEBIDA_CITANDO_IA.id!);
+    expect(linha!.reply_to_message_id).toBe("msg-pdf");
+    expect(Object.keys(linha!.metadata ?? {})).not.toContain("reply_to_media");
+  });
+});

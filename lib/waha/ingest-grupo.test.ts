@@ -51,6 +51,8 @@ function banco(cfg: {
   externosJaGravados?: string[];
   /** #3566 — os contatos que o rótulo da menção pode achar. */
   contatos?: Array<{ name: string | null; display_name: string | null; phone_number: string | null; wa_lid: string | null }>;
+  /** Os `external_id` de grupo já gravados que uma citação pode achar (`resolverCitada`). */
+  citadasGravadas?: Array<{ id: string; external_id: string }>;
 } = {}): Banco {
   const inserts: Banco["inserts"] = [];
   const updates: Banco["updates"] = [];
@@ -70,6 +72,16 @@ function banco(cfg: {
           filtros.get("group_chat_id") === GRUPO &&
           filtros.get("enabled") === true;
         return { data: casa ? { id: "g1", subject: "Clientes VIP", ...cfg.ligado } : null, error: null };
+      }
+      if (tabela === "messages" && op === "select" && filtros.has("__like")) {
+        // O LIKE da busca da citada (`%@g.us\_<id>\_%` ou `%@g.us\_<id>`),
+        // aplicado de verdade sobre os ids gravados.
+        const padrao = (filtros.get("__like") as string).replaceAll("\\_", "_");
+        const meio = padrao.replace(/^%/, "").replace(/%$/, "");
+        const linha = (cfg.citadasGravadas ?? []).find((l) =>
+          padrao.endsWith("%") ? l.external_id.includes(meio) : l.external_id.endsWith(meio),
+        );
+        return { data: linha ? { id: linha.id } : null, error: null };
       }
       if (tabela === "messages" && op === "select") {
         const ids = (filtros.get("external_id") as string[] | undefined) ?? [];
@@ -95,6 +107,7 @@ function banco(cfg: {
       eq: (c: string, v: unknown) => { filtros.set(c, v); return q; },
       in: (c: string, v: unknown) => { filtros.set(c, v); return q; },
       is: () => q,
+      like: (_c: string, p: string) => { filtros.set("__like", p); return q; },
       gte: () => q,
       limit: () => q,
       order: () => q,
@@ -390,5 +403,45 @@ describe("mencoesDoGrupo — o mesmo leitor de JID do remetente", () => {
     expect(mencoesDoGrupo({ from: GRUPO, _data: { message: { contextInfo: { mentionedJid: "x" } } } })).toEqual([]);
     // O AUTOR da mensagem não é menção: `participant` sozinho não produz lista.
     expect(mencoesDoGrupo({ from: GRUPO, participant: "100000000000001@lid" })).toEqual([]);
+  });
+});
+
+/**
+ * O "responder em cima" no grupo, pela entrada real do canal: o id do fio sai
+ * do meio do id completo de grupo (e não do participante no fim), e a citada é
+ * procurada na conversa do grupo.
+ */
+describe("grupo LIGADO — a resposta citada entra no fio", () => {
+  const CITADA_ID = `false_${GRUPO}_3EB0AAAA00000000000001_100000000000002@lid`;
+
+  it("citada gravada no grupo: a linha nova aponta para ela", async () => {
+    const b = banco({
+      ligado: { contact_id: "c-g", conversation_id: "v-g" },
+      citadasGravadas: [{ id: "msg-citada", external_id: CITADA_ID }],
+    });
+    await dispatchWahaEvent(
+      b.admin as never,
+      SESSION as never,
+      envelope({ ...RECEBIDA, body: "sigam essa", replyTo: { id: CITADA_ID, body: "Pessoal, vejam os valores" } }),
+      "req-1",
+    );
+    const linha = b.inserts.find((i) => i.tabela === "messages")!.linha;
+    expect(linha.reply_to_message_id, "a citação no grupo entrou solta").toBe("msg-citada");
+  });
+
+  it("citada fora do CRM (PDF): o tipo e o nome do arquivo ficam em `metadata`", async () => {
+    const b = banco({ ligado: { contact_id: "c-g", conversation_id: "v-g" } });
+    await dispatchWahaEvent(
+      b.admin as never,
+      SESSION as never,
+      envelope({
+        ...RECEBIDA,
+        replyTo: { id: "3EB0BBBB0000000000000002", _data: { documentMessage: { fileName: "tabela.pdf" } } },
+      }),
+      "req-1",
+    );
+    const linha = b.inserts.find((i) => i.tabela === "messages")!.linha;
+    expect(linha.reply_to_message_id).toBeNull();
+    expect(linha.metadata).toMatchObject({ reply_to_media: { type: "document", filename: "tabela.pdf" } });
   });
 });

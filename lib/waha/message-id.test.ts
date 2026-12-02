@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { canonicalWahaExternalId, wahaEchoExternalIds, parseWahaMessageId } from "./message-id";
+import { canonicalWahaExternalId, idDaMensagemNoFio, wahaEchoExternalIds, parseWahaMessageId } from "./message-id";
 
 /**
  * Fase 4A-3 — o external_id null nasceu de shapes de resposta do sendText que
@@ -87,5 +87,21 @@ describe("canonicalWahaExternalId", () => {
     // Reduzido, o de 4 segmentos viraria o JID do participante.
     expect(canonicalWahaExternalId("true_120363@g.us_3EB0AB")).toBe("true_120363@g.us_3EB0AB");
     expect(canonicalWahaExternalId("true_120363@g.us_3EB0AB_9999@lid")).toBe("true_120363@g.us_3EB0AB_9999@lid");
+  });
+});
+
+
+describe("idDaMensagemNoFio — o id que uma citação aponta", () => {
+  it("grupo com participante: o miolo, não o participante do fim", () => {
+    expect(idDaMensagemNoFio("false_120363000000000001@g.us_3EB0AAAA00000000000001_7439000000001@lid")).toBe(
+      "3EB0AAAA00000000000001",
+    );
+  });
+  it("grupo sem participante e conversa individual: o bare", () => {
+    expect(idDaMensagemNoFio("true_120363000000000001@g.us_3A0000000000000000B1")).toBe("3A0000000000000000B1");
+    expect(idDaMensagemNoFio("false_5548999990000@c.us_3EB0BBBB00000000000000")).toBe("3EB0BBBB00000000000000");
+  });
+  it("id já bare passa intacto", () => {
+    expect(idDaMensagemNoFio("3EB0BBBB00000000000000")).toBe("3EB0BBBB00000000000000");
   });
 });

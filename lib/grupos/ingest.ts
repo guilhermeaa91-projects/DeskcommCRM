@@ -27,6 +27,20 @@ import { logger } from "@/lib/logger";
 import { CHAVE_DAS_MENCOES, textoComMencoesResolvidas } from "@/lib/messaging/mencoes-de-grupo";
 import { remetenteDeGrupoSchema, type RemetenteDeGrupo } from "@/lib/messaging/remetente-de-grupo";
 import { previaDaMensagem } from "@/lib/messaging/previa-da-mensagem";
+import { metadataDaCitacaoSemLinha, type MidiaCitada } from "@/lib/messaging/citacao-sem-linha";
+
+/**
+ * O "responder em cima" dentro do grupo, já tirado do payload pelo canal.
+ *
+ * `idDoFio` é o id DA MENSAGEM citada, sem chat e sem participante — o miolo
+ * que o `external_id` de grupo carrega no meio (`..._<idDoFio>_<participante>`).
+ * Quem chama extrai; daqui para baixo ninguém conhece o formato do provedor.
+ */
+export interface CitacaoDeGrupo {
+  idDoFio: string;
+  texto: string | null;
+  midia: MidiaCitada | null;
+}
 
 export interface EntradaDeGrupo {
   organizationId: string;
@@ -54,6 +68,13 @@ export interface EntradaDeGrupo {
    * dela); o grupo segue a mesma régua para não perder a foto que chegou sem link.
    */
   temMidia?: boolean;
+  /**
+   * A mensagem respondeu em cima de outra. Resolvida contra a MESMA conversa
+   * do grupo: achou, vira `reply_to_message_id`; não achou (citada anterior à
+   * conexão ou ao grupo ser ligado), o que foi citado fica em `metadata` como
+   * na conversa individual (`lib/messaging/citacao-sem-linha.ts`).
+   */
+  citacao?: CitacaoDeGrupo | null;
 }
 
 export interface IngestDeGrupoDb {
@@ -110,6 +131,13 @@ export interface IngestDeGrupoDb {
    * tela. O `group_sender` é o AUTOR e não serve de nome para o mencionado.
    */
   rotulosDasMencoes(org: string, mencoes: RemetenteDeGrupo[]): Promise<RemetenteDeGrupo[]>;
+  /**
+   * A linha da mensagem CITADA, presa à MESMA conversa e à MESMA organização
+   * (service role bypassa RLS, e apontar para fora da conversa mostraria na
+   * bolha o texto de outro atendimento — a régua do envio e da conversa
+   * individual). `null` quando não está no CRM.
+   */
+  resolverCitada(org: string, conversationId: string, idDoFio: string): Promise<string | null>;
   /**
    * Conversa de grupo FECHADA (closed/resolved/archived) volta a `open` quando chega
    * mensagem nova — o que a conversa individual faz em `fn_service_inbound`, que pula grupos.
@@ -184,6 +212,7 @@ export async function gravarMensagemDeGrupo(
   // mensagem menciona alguém: mensagem sem menção não paga leitura nenhuma e
   // grava `metadata` sem a chave, byte a byte como antes.
   const mencoes = e.mencoes?.length ? await db.rotulosDasMencoes(e.organizationId, e.mencoes) : [];
+  const citadaId = e.citacao ? await db.resolverCitada(e.organizationId, conversationId, e.citacao.idDoFio) : null;
   const agora = new Date().toISOString();
   const resultado = await db.inserirMensagem({
     organization_id: e.organizationId,
@@ -200,6 +229,7 @@ export async function gravarMensagemDeGrupo(
     sent_via: "external_device",
     sent_at: e.sentAt,
     delivered_at: e.direction === "inbound" ? agora : null,
+    reply_to_message_id: citadaId,
     metadata: {
       // `body` NÃO é reescrito (#3566): o texto cru do provedor fica com o
       // `@<lid>` e quem resolve é a exibição (`textoComMencoesResolvidas`). O
@@ -207,6 +237,9 @@ export async function gravarMensagemDeGrupo(
       raw_type: e.rawType,
       ...(remetente?.success ? { group_sender: remetente.data } : {}),
       ...(mencoes.length > 0 ? { [CHAVE_DAS_MENCOES]: mencoes } : {}),
+      // A cópia do citado só quando NÃO há ponteiro — a mesma régua da
+      // conversa individual (`lib/messaging/citacao-sem-linha.ts`).
+      ...(citadaId ? {} : metadataDaCitacaoSemLinha(e.citacao ?? null)),
     },
   });
   if (resultado.status === "duplicada") return "duplicada";
@@ -465,6 +498,36 @@ export function criarIngestDeGrupoDb(admin: SupabaseClient): IngestDeGrupoDb {
       });
     },
 
+    async resolverCitada(org, conversationId, idDoFio) {
+      // Teto de 16, o mesmo da conversa individual: um id real do WhatsApp tem
+      // 20+ caracteres aleatórios; abaixo disso o LIKE casaria outra mensagem
+      // por coincidência em vez de achar esta. Fora do alfabeto do id (que é
+      // hexadecimal/alfanumérico), também não procura: `%` e `_` no valor
+      // virariam curinga.
+      if (idDoFio.length < 16 || !/^[A-Za-z0-9]+$/.test(idDoFio)) return null;
+      // O `external_id` de grupo é o id completo: `<de_mim>_<grupo>@g.us_<msg>`
+      // ou, com participante, `..._<msg>_<participante>`. Duas leituras, uma por
+      // forma — a mesma escolha de `rotulosDasMencoes`, em vez de um `.or()`
+      // montado em string.
+      for (const padrao of [`%@g.us\\_${idDoFio}\\_%`, `%@g.us\\_${idDoFio}`]) {
+        const { data, error } = await admin
+          .from("messages")
+          .select("id")
+          .eq("organization_id", org)
+          .eq("conversation_id", conversationId)
+          .like("external_id", padrao)
+          .limit(1)
+          .maybeSingle();
+        // Leitura que falhou NÃO derruba a mensagem: ela entra com a cópia do
+        // citado, como entraria se a citada não estivesse no CRM.
+        if (error) {
+          logger.warn("[grupos.ingest] citada não lida", { organization_id: org, causa: error.message });
+          return null;
+        }
+        if (data) return (data as { id: string }).id;
+      }
+      return null;
+    },
     async reabrirSeFechada(org, conversationId, messageId, quando) {
       // `trg_service_stamp_status` carimba a revisão de serviço e limpa o dono,
       // como na reabertura da conversa individual. O filtro `is_group` garante
